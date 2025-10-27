@@ -1,0 +1,124 @@
+// boot_start:
+//     boot_lost_el:
+//         pb_req_lost_el(pb_rsp_lost_el)
+//     boot_lost_el_wait_for_rsp:
+//         timeout -> retry -> retry cnt <= LIMIT -> delay -> boot_lost_el
+//                                       > -> error
+//         pb_rsp_lost_el -> ERR -> boot_lost_el
+//                        ↪ OK -> boot_dry_version
+//     boot_dry_version:
+
+// .h
+typedef enum
+{
+    EVENT_NONE,
+    EVENT_BOOT,
+    EVENT_POWER_ON,
+    EVENT_POWER_OFF,
+    EVENT_PT_START_BUTTON,
+    EVENT_PT_ALL_BUTTON,
+    EVENT_PT_GET_VERSION,
+
+    EVENT_NUM
+} event_t;
+
+// .c
+enum
+{
+    EVENT_INTERNAL_NEXT = EVENT_NUM,
+    EVENT_INTERNAL_SKIP,
+    EVENT_INTERNAL_RETRY,
+    EVENT_INTERNAL_HEART,
+    EVENT_INTERNAL_ERROR,
+
+    EVENT_ALL_NUM
+};
+
+table[] =                                                                                             // ↱(only check if EVENT_INTERNAL_RETRY, 0 - UNLIMITED)
+//src,                        event,                 dst,                         action,                retry_limit,   text / TRACE prefix
+{STATE_ANY,                   EVENT_INTERNAL_ERROR,  STATE_ERROR,                 NULL,                  0            , "ERROR"                           },
+{STATE_STARTUP,               EVENT_BOOT,            STATE_BOOT,                  boot_start,            0            , "BOOT"                            },
+{STATE_BOOT,                  EVENT_INTERNAL_NEXT,   STATE_BOOT_LOST_EL,          cmd3_lost_el,          0            , "CMD 3 (LOST EL) "                },
+{STATE_BOOT_LOST_EL,          EVENT_INTERNAL_RETRY,  STATE_BOOT_LOST_EL,          cmd3_lost_el,          MAX_RETRY_CNT, "CMD 3 (LOST EL) "                },
+{STATE_BOOT_LOST_EL,          EVENT_INTERNAL_NEXT,   STATE_BOOT_DRY_VER,          cmd1_dry_ver,          0            , "CMD 1 (DRY VER) "                },
+{STATE_BOOT_DRY_VER,          EVENT_INTERNAL_RETRY,  STATE_BOOT_DRY_VER,          cmd1_dry_ver,          MAX_RETRY_CNT, "CMD 1 (DRY VER) "                },
+{STATE_BOOT_DRY_VER,          EVENT_INTERNAL_NEXT,   STATE_BOOT_DRY_UPDATE,       cmd2_dry_update,       0            , "CMD 2 (DRY UPDATE) "             },
+{STATE_BOOT_DRY_VER,          EVENT_INTERNAL_SKIP,   STATE_BOOT_SM_READ_SETTINGS, cmd9_sm_read_settings, 0            , "CMD 9 (SM - READ SETT) "         },
+{STATE_BOOT_DRY_UPDATE,       EVENT_INTERNAL_RETRY,  STATE_BOOT_DRY_UPDATE,       cmd2_dry_update,       MAX_RETRY_CNT, "CMD 2 (DRY UPDATE) "             },
+{STATE_BOOT_DRY_UPDATE,       EVENT_INTERNAL_NEXT,   STATE_BOOT_SM_READ_SETTINGS, cmd9_sm_read_settings, 0            , "CMD 9 (SM - READ SETT) "         },
+{STATE_BOOT_SM_READ_SETTINGS, EVENT_INTERNAL_RETRY,  STATE_BOOT_SM_READ_SETTINGS, cmd9_sm_read_settings, MAX_RETRY_CNT, "CMD 9 (SM - READ SETT) "         },
+{STATE_BOOT_SM_READ_SETTINGS, EVENT_INTERNAL_NEXT,   STATE_IDLE,                  NULL,                  0            , ""                                },
+{STATE_IDLE,                  EVENT_POWER_ON,        STATE_POWER_ON,              cmd7_power_on,         0            , "CMD 7 (CHANGE STATUS: POWER ON)" },
+{STATE_POWER_ON,              EVENT_INTERNAL_RETRY,  STATE_POWER_ON,              cmd7_power_on,         0            , "CMD 7 (CHANGE STATUS: POWER ON)" },
+{STATE_POWER_ON,              EVENT_INTERNAL_NEXT,   STATE_ACTIVE,                NULL,                  0            , ""                                },
+{STATE_ACTIVE,                EVENT_INTERNAL_HEART,  STATE_ACTIVE,                cmd0_heart,            0            , "CMD 0 (HEART)"                   },
+{STATE_ACTIVE,                EVENT_POWER_OFF,       STATE_IDLE,                  cmd7_power_off,        0            , "CMD 7 (CHANGE STATUS: POWER OFF)"},
+{STATE_PROD_TEST,             EVENT_INTERNAL_HEART,  STATE_PROD_TEST,             cmd10_pt_heart,        0            , "CMD 10 (PROD TEST HEART)"        },
+{STATE_PROD_TEST,             EVENT_PT_START_BUTTON, STATE_PROD_TEST,             cmd10_pt_start_button, 0            , "CMD 10 (PROD TEST START BUTTON)" },
+{STATE_PROD_TEST,             EVENT_PT_ALL_BUTTON,   STATE_PROD_TEST,             cmd10_pt_all_buttons,  0            , "CMD 10 (PROD TEST ALL BUTTONS)"  },
+{STATE_PROD_TEST,             EVENT_PT_GET_VERSION,  STATE_PROD_TEST,             cmd10_pt_get_version,  0            , "CMD 10 (PROD TEST GET VERSION)"  },
+
+process()
+    event = event_pop()
+    if event == EVENT_NONE
+        return
+
+    foreach t in table
+        // Look if event exists for the current state
+        if (t.src == data.state || t.src == STATE_ANY) && t.event == event
+            handle_transition(t)
+            return
+    print("Warning: event:{event} not supported in state:{data.state}")
+
+
+handle_transition(t)
+    print("{data.state} --{t.event}--> {t.dst}") // Note we use data.state instead of transition.state since that could be STATE_ANY
+
+    // Check if transitioning to a new state
+    if data.state != t.dst
+        data.state = t.dst
+        data.retry_cnt = 0
+
+    // Check for max retries
+    if t.event == EVENT_INTERNAL_RETRY
+        data.retry_cnt++
+        if t.retry_limit > 0 && data.retry_cnt > t.retry_limit
+            post_event(EVENT_INTERNAL_ERROR)
+            return
+
+    if t.action
+        t.action()
+
+tick_isr()
+    active_time++
+
+    if active_time > 150
+        post_event(EVENT_INTERNAL_HEART)
+
+post_event_any(event : any_event_t) // local - can call any event (global + internal)
+    if event >= EVENT_NONE && event < EVENT_ALL_NUM
+        event_queue_push(event)
+    else
+        print("Warning: invalid event: {event}")
+
+post_event(event : event_t) // global - can only call global events
+    if event >= EVENT_NONE && event < EVENT_NUM
+        post_event_any(event)
+    else
+        print("Warning: attempt to post internal or invalid event {event}")
+
+boot_start()
+    post_event(EVENT_INTERNAL_NEXT)
+
+cmd3_lost_el()
+    if PB_REQ_CMD3_LOST_EL(data.text, NULL, 0, cmd3_lost_el_rsp) == false // Failed to send
+        post_event(EVENT_INTERNAL_RETRY)
+
+cmd3_lost_el_rsp(port, rsp)
+    if verify(data.text, rsp, size) == false
+        post_event(EVENT_INTERNAL_RETRY)
+        return
+
+    // Do stuff
+
+    post_event(EVENT_INTERNAL_NEXT)

@@ -1,0 +1,199 @@
+// boot_start:
+//     boot_lost_el:
+//         pb_req_lost_el(pb_rsp_lost_el)
+//     boot_lost_el_wait_for_rsp:
+//         timeout -> retry -> retry cnt <= LIMIT -> delay -> boot_lost_el
+//                                       > -> error
+//         pb_rsp_lost_el -> ERR -> boot_lost_el
+//                        ↪ OK -> boot_dry_version
+//     boot_dry_version:
+
+// .h
+typedef enum
+{
+    EVENT_NONE,
+    EVENT_BOOT,
+    EVENT_POWER_ON,
+    EVENT_POWER_OFF,
+    EVENT_PT_START_BUTTON,
+    EVENT_PT_ALL_BUTTONS,
+    EVENT_PT_GET_VERSION,
+
+    EVENT_NUM
+} event_t;
+
+// .c
+enum
+{
+    EVENT_INTERNAL_NEXT = EVENT_NUM,
+    EVENT_INTERNAL_SKIP,
+    EVENT_INTERNAL_RETRY,
+    EVENT_INTERNAL_HEART,
+    EVENT_INTERNAL_ERROR,
+
+    EVENT_ALL_NUM
+};
+
+typedef void (*action_t)(void);
+typedef void (*action_rsp_t)(const char *prefix, void *data);
+
+typedef struct
+{
+    state_t src;
+    event_t event;
+    state_t dst;
+    action_t action;
+    action_rsp_t action_rsp;
+    uint8_t expected_rsp_size;
+    uint8_t retry_limit;
+    const char *prefix;
+} transition_t;
+
+transition_table[] =                                                                                                                                        // ↱(only check if EVENT_INTERNAL_RETRY, 0 - UNLIMITED)
+//src,                        event,                 dst,                         action,                action_rsp,       expected_rsp_size,                  retry_limit,   prefix
+{STATE_ANY,                   EVENT_INTERNAL_ERROR,  STATE_ERROR,                 NULL,                  NULL,             0,                                  0            , "ERROR"                           },
+{STATE_STARTUP,               EVENT_BOOT,            STATE_BOOT,                  boot_start,            NULL,             0,                                  0            , "BOOT START - "                   },
+{STATE_BOOT,                  EVENT_INTERNAL_NEXT,   STATE_BOOT_LOST_EL,          cmd3_lost_el,          cmd3_lost_el_rsp, sizeof(lost_electricity_cmd_rsp_t), 0            , "CMD 3 (LOST EL) "                },
+{STATE_BOOT_LOST_EL,          EVENT_INTERNAL_RETRY,  STATE_BOOT_LOST_EL,          cmd3_lost_el,          cmd3_lost_el_rsp, sizeof(lost_electricity_cmd_rsp_t), MAX_RETRY_CNT, "CMD 3 (LOST EL) "                },
+{STATE_BOOT_LOST_EL,          EVENT_INTERNAL_NEXT,   STATE_BOOT_DRY_VER,          cmd1_dry_ver,          cmd1_dry_ver_rsp,                                     0            , "CMD 1 (DRY VER) "                },
+{STATE_BOOT_DRY_VER,          EVENT_INTERNAL_RETRY,  STATE_BOOT_DRY_VER,          cmd1_dry_ver,          cmd1_dry_ver_rsp,                                     MAX_RETRY_CNT, "CMD 1 (DRY VER) "                },
+{STATE_BOOT_DRY_VER,          EVENT_INTERNAL_NEXT,   STATE_BOOT_DRY_UPDATE,       cmd2_dry_update,                                                             0            , "CMD 2 (DRY UPDATE) "             },
+{STATE_BOOT_DRY_VER,          EVENT_INTERNAL_SKIP,   STATE_BOOT_SM_READ_SETTINGS, cmd9_sm_read_settings,                                                       0            , "CMD 9 (SM - READ SETT) "         },
+{STATE_BOOT_DRY_UPDATE,       EVENT_INTERNAL_RETRY,  STATE_BOOT_DRY_UPDATE,       cmd2_dry_update,                                                             MAX_RETRY_CNT, "CMD 2 (DRY UPDATE) "             },
+{STATE_BOOT_DRY_UPDATE,       EVENT_INTERNAL_NEXT,   STATE_BOOT_SM_READ_SETTINGS, cmd9_sm_read_settings,                                                       0            , "CMD 9 (SM - READ SETT) "         },
+{STATE_BOOT_SM_READ_SETTINGS, EVENT_INTERNAL_RETRY,  STATE_BOOT_SM_READ_SETTINGS, cmd9_sm_read_settings,                                                       MAX_RETRY_CNT, "CMD 9 (SM - READ SETT) "         },
+{STATE_BOOT_SM_READ_SETTINGS, EVENT_INTERNAL_NEXT,   STATE_IDLE,                  NULL,                                                                        0            , ""                                },
+{STATE_IDLE,                  EVENT_POWER_ON,        STATE_POWER_ON,              cmd7_power_on,                                                               0            , "CMD 7 (CHANGE STATUS: POWER ON)" },
+{STATE_POWER_ON,              EVENT_INTERNAL_RETRY,  STATE_POWER_ON,              cmd7_power_on,                                                               0            , "CMD 7 (CHANGE STATUS: POWER ON)" },
+{STATE_POWER_ON,              EVENT_INTERNAL_NEXT,   STATE_ACTIVE,                NULL,                                                                        0            , ""                                },
+{STATE_ACTIVE,                EVENT_INTERNAL_HEART,  STATE_ACTIVE,                cmd0_heart,                                                                  0            , "CMD 0 (HEART)"                   },
+{STATE_ACTIVE,                EVENT_POWER_OFF,       STATE_IDLE,                  cmd7_power_off,                                                              0            , "CMD 7 (CHANGE STATUS: POWER OFF)"},
+{STATE_PROD_TEST,             EVENT_INTERNAL_HEART,  STATE_PROD_TEST,             cmd10_pt_heart,                                                              0            , "CMD 10 (PROD TEST HEART)"        },
+{STATE_PROD_TEST,             EVENT_PT_START_BUTTON, STATE_PROD_TEST,             cmd10_pt_start_button,                                                       0            , "CMD 10 (PROD TEST START BUTTON)" },
+{STATE_PROD_TEST,             EVENT_PT_ALL_BUTTONS,  STATE_PROD_TEST,             cmd10_pt_all_buttons,                                                        0            , "CMD 10 (PROD TEST ALL BUTTONS)"  },
+{STATE_PROD_TEST,             EVENT_PT_GET_VERSION,  STATE_PROD_TEST,             cmd10_pt_get_version,                                                        0            , "CMD 10 (PROD TEST GET VERSION)"  },
+
+process()
+    event = event_pop()
+    if event == EVENT_NONE
+        return
+
+    foreach t in transition_table
+        // Look if event exists for the current state
+        if (t.src == data.state || t.src == STATE_ANY) && t.event == event
+            transition = t
+            handle_transition(t)
+            return
+
+    transition = NULL
+    trace("Warning: event:{event} not supported in state:{data.state}")
+
+handle_transition(t)
+    trace("{data.state} --{t.event}--> {t.dst}") // Note we use data.state instead of transition.state since that could be STATE_ANY
+
+    // Check if transitioning to a new state
+    if data.state != t.dst
+        data.state = t.dst
+        data.retry_cnt = 0
+
+    // Check for max retries
+    if t.event == EVENT_INTERNAL_RETRY
+        data.retry_cnt++
+        if t.retry_limit > 0 && data.retry_cnt > t.retry_limit
+            post_event(EVENT_INTERNAL_ERROR)
+            return
+
+    if t.action
+        if t.action(t) == false
+            post_event(EVENT_INTERNAL_RETRY)
+
+tick_isr()
+    active_time++
+
+    if active_time > 150
+        post_event(EVENT_INTERNAL_HEART)
+
+post_event_any(event : any_event_t) // local - can call any event (global + internal)
+    if event >= EVENT_NONE && event < EVENT_ALL_NUM
+        event_queue_push(event)
+    else
+        trace("Warning: invalid event: %s", event)
+
+post_event(event : event_t) // global - can only call global events
+    if event >= EVENT_NONE && event < EVENT_NUM
+        post_event_any(event)
+    else
+        trace("Warning: attempt to post internal or invalid event: %s", event)
+
+#define PB_REQ_CMD0_HEARTBEAT(prefix, data, size) _req_send_and_verify(prefix, COM_GPB_CMD_LOST_ELECTRICITY, COM_GPB_SUBCMD_NONE, data, size, _common_rsp_callback)
+#define PB_REQ_CMD3_LOST_EL(prefix, data, size)   _req_send_and_verify(prefix, COM_GPB_CMD_HEARTBEAT,        COM_GPB_SUBCMD_NONE, data, size, _common_rsp_callback)
+
+_req_send_and_verify(prefix, cmd, subcmd, data, size, cb)
+    // Send
+    // trace return value
+    // if ok return true, else false
+
+_rsp_verify(prefix, rsp, exp_size)
+    // do checks return true if ok, otherwise false
+
+_common_rsp_callback(port, rsp)
+    if _rsp_verify(transition.prefix, rsp, transition.expected_rsp_size) == false
+        post_event(EVENT_INTERNAL_RETRY)
+    else
+        transition.rsp_cb(transition.prefix, rsp->data)
+
+boot_start(t)
+    trace("%sOK", t->prefix)
+    post_event(EVENT_INTERNAL_NEXT)
+
+cmd0_heart(t)
+    // Prep data
+    _fill_hb()
+    success = PB_REQ_CMD0_HEARTBEAT(t->, data.heart.req, sizeof(data.heart.req))
+    _clear_hb()
+    return success
+
+cmd0_heart_rsp(prefix, data)
+    hb = (heartbeat_data_cmd_rsp_t) data
+    trace("%sID:%d, ...", prefix, hb.prog_id)
+
+cmd1_dry_ver(prefix)
+    return PB_REQ_CMD1_DRY_VER(NULL, 0)
+
+cmd1_dry_ver_rsp(prefix, data)
+    data.dt_ver.rsp = (drytable_ver_cmd_rsp_t)data
+    if gvar.ver != data.dt_ver.rsp.ver
+        post_event(EVENT_INTERNAL_NEXT)
+    else
+        if dt_layout_init()
+            post_event(EVENT_INTERNAL_SKIP)
+        else
+            post_event(EVENT_INTERNAL_NEXT)
+
+cmd2_dry_update(prefix)
+    data.dt_update.req.curr_pkg_num = 0
+
+    trace("%sStarted", prefix)
+
+    return PB_REQ_CMD2_DRY_UPDATE(&data.dt_update.req, sizeof(data.dt_update.req))
+
+cmd2_dry_update_rsp(prefix, data)
+    data.dt_update.rsp = (drytable_update_cmd_rsp_t)data
+
+    trace("%sProgress %d/%d", prefix, pkt_num, total_pkts)
+
+    if data.dt_update.rsp.pkt_num < total_pkts
+        PB_REQ_CMD2_DRY_UPDATE(&data.dt_update.req, sizeof(data.dt_update.req))
+    elif data.dt_update.rsp.pkt_num == total_pkts
+        trace("%sDone", prefix)
+        post_event(EVENT_INTERNAL_NEXT)
+    else
+        post_event(EVENT_INTERNAL_ERROR)
+
+cmd3_lost_el(prefix)
+    return PB_REQ_CMD3_LOST_EL(prefix, NULL, 0)
+
+cmd3_lost_el_rsp(prefix, data)
+    // Do stuff
+
+    post_event(EVENT_INTERNAL_NEXT)

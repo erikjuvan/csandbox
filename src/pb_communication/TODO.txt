@@ -1,0 +1,44 @@
+- v TRACE dodaj REQ/RSP
+- retry event logic (not consumed lifetime attribute), trenutno ce nismo v pravem stanju event enostavno izgine. Lahko bi preverili ce je current_time < (spawn_time + duration) in ga dali na konec vrste.
+- events with arguments
+- match REQID RSPID, or just somehow check that request is not in progress, so basically only allow 1 request in progress at a time
+
+- optimized event lookup (split table into sub tables grouped by source state)
+
+typedef struct {
+    const transition_t *transitions;
+    size_t count;
+} state_transitions_t;
+
+static const transition_t state_startup_transitions[] = {
+    {STATE_STARTUP, EVENT_BOOT, STATE_BOOT, boot_start, NULL, 0, 0, "BOOT START"},
+};
+
+static const transition_t state_boot_transitions[] = {
+    {STATE_BOOT, EVENT_INTERNAL_NEXT, STATE_BOOT_LOST_EL, cmd3_lost_el, cmd3_lost_el_rsp, sizeof(lost_electricity_cmd_rsp_t), 0, "CMD 3 (LOST EL)"},
+};
+
+static const state_transitions_t transition_map[] = {
+    [STATE_STARTUP] = { state_startup_transitions, ARRAY_SIZE(state_startup_transitions) },
+    [STATE_BOOT]    = { state_boot_transitions,    ARRAY_SIZE(state_boot_transitions) },
+    // ...
+    [STATE_ANY]     = { &error_transition, 1 },
+};
+
+const state_transitions_t *ts = &transition_map[fsm.state];
+for (size_t i = 0; i < ts->count; ++i) {
+    const transition_t *t = &ts->transitions[i];
+    if (t->event == event) {
+        handle_transition(t);
+        return;
+    }
+}
+
+// fallback for STATE_ANY
+ts = &transition_map[STATE_ANY];
+for (size_t i = 0; i < ts->count; ++i) {
+    if (ts->transitions[i].event == event) {
+        handle_transition(&ts->transitions[i]);
+        return;
+    }
+}
